@@ -134,6 +134,27 @@ class Document(Base):
     internal = Column(Integer, default=0)  # bool: внутренняя агентская инструкция (исключать из KB для оценки)
 
 
+class DocumentVersion(Base):
+    """История страниц базы знаний: каждая смена текста, появление и пропажа страницы.
+
+    Нужна для оценки чатов по той версии KB, что действовала в день чата: таблица documents
+    хранит только текущий текст. Версия страницы действует с valid_from до следующей версии
+    того же url. removed=1 — с этого момента страницы на сайте нет.
+    source: crawl (ночной краул / заливка из браузера), backfill (восстановлено из старой
+    выгрузки), seed (текущий текст на момент включения истории)."""
+    __tablename__ = "document_versions"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    url = Column(String, index=True)
+    slug = Column(String, nullable=True)
+    title = Column(String, nullable=True)
+    markdown = Column(Text, nullable=True)
+    content_hash = Column(String, nullable=True)
+    valid_from = Column(DateTime, index=True)
+    removed = Column(Integer, default=0)
+    source = Column(String, default="crawl")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class CaseAck(Base):
     """Отметка «разобрано» на кейсе страницы Long Cases.
 

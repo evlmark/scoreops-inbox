@@ -5,7 +5,7 @@
 import hashlib
 from datetime import datetime
 
-from db import Document
+from db import Document, DocumentVersion
 
 # Лендинги-меню без полезного контента — не кладём в базу знаний.
 SKIP_SLUGS = {"pyme", "pyme-pm-pfae"}
@@ -28,6 +28,13 @@ def filter_records(records):
             continue
         out.append(r)
     return out
+
+
+def _version(session, r, h, now, source="crawl"):
+    """Пишет новую версию страницы в историю (document_versions)."""
+    session.add(DocumentVersion(url=r["url"], slug=r.get("slug"), title=r.get("title"),
+                                markdown=r.get("markdown", ""), content_hash=h,
+                                valid_from=now, removed=0, source=source))
 
 
 def apply_documents(session, records, apply_removals=True):
@@ -66,6 +73,7 @@ def apply_documents(session, records, apply_removals=True):
                 removed_at=None,
             )
             session.add(doc)
+            _version(session, r, h, now)
             added += 1
             changes.append({"url": url, "change": "added"})
         else:
@@ -78,6 +86,7 @@ def apply_documents(session, records, apply_removals=True):
                 doc.content_hash = h
                 doc.updated_at = now
                 doc.removed_at = None
+                _version(session, r, h, now)
                 updated += 1
                 changes.append({"url": url, "change": "restored" if was_removed else "updated"})
             else:
@@ -88,6 +97,8 @@ def apply_documents(session, records, apply_removals=True):
         for url, doc in existing.items():
             if url not in seen_urls and doc.removed_at is None:
                 doc.removed_at = now
+                session.add(DocumentVersion(url=url, slug=doc.slug, title=doc.title, valid_from=now,
+                                            removed=1, source="crawl"))
                 removed += 1
                 changes.append({"url": url, "change": "removed"})
 

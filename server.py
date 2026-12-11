@@ -23,6 +23,7 @@ from db import (
     Session as DBSession, Message as DBMessage, Call as DBCall,
     Conversation as DBConversation, detect_agent_name,
     Document as DBDocument, CrawlRun as DBCrawlRun, PullRun as DBPullRun,
+    DocumentVersion as DBDocumentVersion,
     Topic as DBTopic, TopicSuggestion as DBTopicSuggestion,
     IndividualDialogue as DBIndividual, UserAccess as DBUserAccess,
     Question as DBQuestion, QuestionTheme as DBQuestionTheme,
@@ -588,6 +589,206 @@ def kb_documents_upload(payload: KBUpload):
         res["note"] = f"removals skipped: {len(kept)} pages < min_pages={payload.min_pages}"
     res["changes"] = res.get("changes", [])[:200]
     return res
+
+
+# ---------------- История KB: оценка чата по версии базы на дату чата ----------------
+
+def _parse_at(at: str) -> datetime:
+    """'2026-11-05' или ISO-время; голая дата = конец этого дня."""
+    at = (at or "").strip()
+    if len(at) == 10:
+        return datetime.fromisoformat(at) + timedelta(days=1) - timedelta(microseconds=1)
+    return datetime.fromisoformat(at.replace("Z", "").split("+")[0])
+
+
+@app.get("/admin/kb-versions")
+def kb_versions_timeline():
+    """Моменты, когда менялась KB (с точностью до минуты), и сколько страниц сменилось.
+    Клиент по created_at чата выбирает последний момент не позже чата и берёт его снимок."""
+    db = SessionLocal()
+    try:
+        rows = db.query(DBDocumentVersion.valid_from, DBDocumentVersion.source,
+                        DBDocumentVersion.removed).all()
+        by = {}
+        for vf, src, rm in rows:
+            k = vf.strftime("%Y-%m-%dT%H:%M")
+            e = by.setdefault(k, {"valid_from": k, "pages": 0, "removed": 0, "sources": {}})
+            e["removed" if rm else "pages"] += 1
+            e["sources"][src] = e["sources"].get(src, 0) + 1
+        return {"total_versions": len(rows), "timeline": [by[k] for k in sorted(by)]}
+    finally:
+        db.close()
+
+
+def _kb_state(db, at: datetime):
+    """Состояние KB на момент at: {url: version}. exact=False, если at раньше всей истории —
+    тогда берём самый ранний известный текст страниц, но только тех, что уже были на сайте
+    (documents.first_seen <= at)."""
+    from kb_import import SKIP_SLUGS
+    vers = (db.query(DBDocumentVersion)
+              .filter(DBDocumentVersion.valid_from <= at)
+              .order_by(DBDocumentVersion.url, DBDocumentVersion.valid_from, DBDocumentVersion.id).all())
+    state = {}
+    for v in vers:
+        state[v.url] = v
+    exact = bool(state)
+    if not exact:
+        # по slug, а не по url: 03.11 часть url переписали (декодирование, без ?authuser=0),
+        # у новых строк first_seen свежий, у старых — настоящий
+        first_seen = {}
+        for slug, fs in db.query(DBDocument.slug, DBDocument.first_seen).all():
+            if fs and (slug not in first_seen or fs < first_seen[slug]):
+                first_seen[slug] = fs
+        earliest = (db.query(DBDocumentVersion).filter(DBDocumentVersion.removed == 0)
+                      .order_by(DBDocumentVersion.url, desc(DBDocumentVersion.valid_from),
+                                desc(DBDocumentVersion.id)).all())
+        for v in earliest:                       # по убыванию: в state остаётся самая ранняя версия
+            fs = first_seen.get(v.slug)
+            if fs is None or fs <= at:
+                state[v.url] = v
+    internal = {d.url for d in db.query(DBDocument.url).filter(DBDocument.internal == 1).all()}
+    docs = [v for u, v in state.items()
+            if not v.removed and u not in internal and (v.slug or "") not in SKIP_SLUGS]
+    return docs, exact
+
+
+@app.get("/admin/kb-snapshot")
+def kb_snapshot(at: str, with_text: int = 1):
+    """KB на момент at (дата = конец дня, или ISO-время). version — метка, которую
+    оценщик пишет в evaluation.kb_version; exact=false — чат старше всей истории KB,
+    взят самый ранний известный текст страниц, существовавших на ту дату."""
+    t = _parse_at(at)
+    db = SessionLocal()
+    try:
+        docs, exact = _kb_state(db, t)
+        if not docs:
+            return {"version": None, "exact": False, "documents": []}
+        vmax = max(v.valid_from for v in docs)
+        version = "kb@" + vmax.strftime("%Y-%m-%dT%H:%M")
+        if not exact:
+            version += "~" + t.strftime("%Y-%m-%d")
+        return {
+            "version": version, "exact": exact, "at": t.isoformat(), "pages": len(docs),
+            "documents": [{"url": v.url, "slug": v.slug, "title": v.title,
+                           "valid_from": v.valid_from.isoformat(), "source": v.source,
+                           **({"markdown": v.markdown or ""} if with_text else {})}
+                          for v in sorted(docs, key=lambda x: x.slug or "")],
+        }
+    finally:
+        db.close()
+
+
+class KBVersionsUpload(BaseModel):
+    valid_from: str
+    documents: List[KBDoc]
+    full: bool = True            # полный снимок сайта: пропавшие на ту дату страницы помечаются removed
+    source: str = "backfill"
+
+
+@app.post("/admin/kb-versions")
+def kb_versions_backfill(payload: KBVersionsUpload):
+    """Досыпать в историю старый снимок KB (например, сохранённую выгрузку сайта).
+    Текущие documents не трогает. Страница пишется, только если её текст отличается от
+    версии, действовавшей на valid_from, так что повторная заливка ничего не дублирует."""
+    from kb_import import filter_records, _hash
+    t = _parse_at(payload.valid_from)
+    records = filter_records([d.dict() for d in payload.documents])
+    db = SessionLocal()
+    try:
+        cur = {}
+        for v in (db.query(DBDocumentVersion).filter(DBDocumentVersion.valid_from <= t)
+                    .order_by(DBDocumentVersion.valid_from, DBDocumentVersion.id).all()):
+            cur[v.url] = v
+        added = same = removed = 0
+        seen = set()
+        for r in records:
+            seen.add(r["url"])
+            h = _hash(r.get("markdown", ""))
+            v = cur.get(r["url"])
+            if v is not None and not v.removed and v.content_hash == h:
+                same += 1
+                continue
+            db.add(DBDocumentVersion(url=r["url"], slug=r.get("slug"), title=r.get("title"),
+                                     markdown=r.get("markdown", ""), content_hash=h, valid_from=t,
+                                     removed=0, source=payload.source))
+            added += 1
+        if payload.full:
+            for u, v in cur.items():
+                if u not in seen and not v.removed:
+                    db.add(DBDocumentVersion(url=u, slug=v.slug, title=v.title, valid_from=t,
+                                             removed=1, source=payload.source))
+                    removed += 1
+        db.commit()
+        return {"ok": True, "valid_from": t.isoformat(), "received": len(payload.documents),
+                "kept_after_filter": len(records), "added": added, "unchanged": same, "removed": removed}
+    except Exception as e:
+        db.rollback()
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+    finally:
+        db.close()
+
+
+@app.post("/admin/kb-versions/seed")
+def kb_versions_seed():
+    """Один раз при включении истории: текущий текст каждой страницы становится версией
+    с valid_from = documents.updated_at. Страницы, у которых такая версия уже есть, пропускаем."""
+    db = SessionLocal()
+    try:
+        have = {(u, h) for u, h in db.query(DBDocumentVersion.url, DBDocumentVersion.content_hash).all()}
+        added = 0
+        for d in db.query(DBDocument).filter(DBDocument.removed_at.is_(None)).all():
+            if (d.url, d.content_hash) in have:
+                continue
+            db.add(DBDocumentVersion(url=d.url, slug=d.slug, title=d.title, markdown=d.markdown,
+                                     content_hash=d.content_hash, valid_from=d.updated_at or datetime.utcnow(),
+                                     removed=0, source="seed"))
+            added += 1
+        db.commit()
+        return {"ok": True, "added": added}
+    finally:
+        db.close()
+
+
+@app.get("/admin/scores-export")
+def scores_export(from_date: str = "2024-01-01", to_date: Optional[str] = None,
+                  queues: Optional[str] = "pyme", limit: int = 200000):
+    """Оценённые обращения без текста: id, дата, оценка, кто оценил, по какой версии KB.
+    Нужна, чтобы посчитать, какие оценки сделаны не по KB на дату чата."""
+    db = SessionLocal()
+    try:
+        q = (db.query(DBConversation.id, DBConversation.created_at, DBConversation.avg_score,
+                      DBConversation.evaluation)
+               .filter(DBConversation.avg_score.isnot(None), DBConversation.merged_into.is_(None),
+                       DBConversation.created_at >= datetime.fromisoformat(from_date)))
+        if to_date:
+            q = q.filter(DBConversation.created_at <= _parse_at(to_date))
+        q = _apply_queue_filter(q, ",".join(PYME_QUEUES) if queues == "pyme" else queues)
+        out = []
+        for cid, ca, sc, ev in q.order_by(DBConversation.created_at).limit(limit).all():
+            ev = ev or {}
+            out.append({"id": cid, "created_at": ca.isoformat() if ca else None, "score": sc,
+                        "source": ev.get("source") or "server", "kb_version": ev.get("kb_version"),
+                        "critical_error": bool(ev.get("critical_error"))})
+        return {"count": len(out), "items": out}
+    finally:
+        db.close()
+
+
+@app.post("/admin/conversations-text")
+async def conversations_text(request: Request):
+    """Диалоги по списку id (для переоценки): {"ids": [...]} -> id, created_at, topic_slug, turns."""
+    body = await request.json()
+    ids = [str(i) for i in (body.get("ids") or [])][:2000]
+    db = SessionLocal()
+    try:
+        rows = db.query(DBConversation).filter(DBConversation.id.in_(ids)).all()
+        return {"items": [{"id": c.id, "type": c.type, "topic_slug": c.topic_slug,
+                           "created_at": c.created_at.isoformat() if c.created_at else None,
+                           "turns": [{"role": t.get("role"), "text": t.get("text")}
+                                     for t in (c.transcript or []) if (t.get("text") or "").strip()]}
+                          for c in rows]}
+    finally:
+        db.close()
 
 
 class AckIn(BaseModel):
@@ -1318,10 +1519,15 @@ async def admin_set_evaluations(request: Request):
 
     Ставит оценку только там, где её нет (avg_score пуст): оценки серверного оценщика не перетираем.
     score — среднее breakdown, если не передан. В evaluation сохраняется source, чтобы внешние
-    оценки можно было отличить от оценок DeepSeek."""
+    оценки можно было отличить от оценок DeepSeek.
+
+    kb_version / kb_exact у элемента — по какой версии KB сделана оценка (метка из /admin/kb-snapshot).
+    "overwrite": true в теле — переоценка: заменяет существующую оценку, прежняя
+    (score, source, kb_version) сохраняется в evaluation.previous."""
     body = await request.json()
     items = body.get("items") or []
     source = (body.get("source") or "claude").strip().lower()
+    overwrite = bool(body.get("overwrite"))
     keys = ("precision", "language", "protocol", "completeness", "empathy")
     db = SessionLocal()
     try:
@@ -1343,13 +1549,21 @@ async def admin_set_evaluations(request: Request):
             if not c:
                 not_found += 1
                 continue
-            if c.avg_score is not None:
+            if c.avg_score is not None and not overwrite:
                 skipped += 1
                 continue
             ev = {"score": score, "breakdown": br,
                   "explanation": (it.get("explanation") or "")[:1000],
                   "critical_error": bool(it.get("critical_error")),
                   "resolved": bool(it.get("resolved")), "source": source}
+            if it.get("kb_version"):
+                ev["kb_version"] = str(it["kb_version"])[:80]
+                ev["kb_exact"] = bool(it.get("kb_exact", True))
+            if c.avg_score is not None:
+                old = c.evaluation or {}
+                ev["previous"] = {"score": c.avg_score, "source": old.get("source") or "server",
+                                  "kb_version": old.get("kb_version"),
+                                  "critical_error": bool(old.get("critical_error"))}
             c.avg_score = score
             c.summary = ev["explanation"]
             c.evaluation = ev

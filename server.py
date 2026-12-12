@@ -594,11 +594,26 @@ def kb_documents_upload(payload: KBUpload):
 # ---------------- История KB: оценка чата по версии базы на дату чата ----------------
 
 def _parse_at(at: str) -> datetime:
-    """'2026-11-05' или ISO-время; голая дата = конец этого дня."""
-    at = (at or "").strip()
+    """'2026-11-05' или ISO-время. Время понимается как конец своей точности: голая дата =
+    конец дня, 'HH:MM' = конец минуты, 'HH:MM:SS' = конец секунды. Иначе снимок по метке из
+    /admin/kb-versions (минуты) не видел бы правки, записанные позже в ту же минуту."""
+    at = (at or "").strip().replace("Z", "").split("+")[0]
+    t = datetime.fromisoformat(at)
     if len(at) == 10:
-        return datetime.fromisoformat(at) + timedelta(days=1) - timedelta(microseconds=1)
-    return datetime.fromisoformat(at.replace("Z", "").split("+")[0])
+        return t + timedelta(days=1) - timedelta(microseconds=1)
+    if len(at) == 16:
+        return t + timedelta(minutes=1) - timedelta(microseconds=1)
+    if len(at) == 19:
+        return t + timedelta(seconds=1) - timedelta(microseconds=1)
+    return t
+
+
+def _kb_key(url: str) -> str:
+    """Одна статья = одна линия истории, даже если адрес переписали (03.11: декодирование,
+    без ?authuser=0, хвостовой слэш)."""
+    from urllib.parse import unquote
+    u = unquote(url or "").replace("?authuser=0", "").replace("&authuser=0", "")
+    return u.rstrip("/").lower()
 
 
 @app.get("/admin/kb-versions")
@@ -630,8 +645,10 @@ def _kb_state(db, at: datetime):
               .order_by(DBDocumentVersion.url, DBDocumentVersion.valid_from, DBDocumentVersion.id).all())
     state = {}
     for v in vers:
-        state[v.url] = v
+        state[_kb_key(v.url)] = v
     exact = bool(state)
+    # метка версии считает и удаления: после снятия страницы набор другой, метка тоже
+    last_change = max((v.valid_from for v in state.values()), default=None)
     if not exact:
         # по slug, а не по url: 03.11 часть url переписали (декодирование, без ?authuser=0),
         # у новых строк first_seen свежий, у старых — настоящий
@@ -645,11 +662,11 @@ def _kb_state(db, at: datetime):
         for v in earliest:                       # по убыванию: в state остаётся самая ранняя версия
             fs = first_seen.get(v.slug)
             if fs is None or fs <= at:
-                state[v.url] = v
-    internal = {d.url for d in db.query(DBDocument.url).filter(DBDocument.internal == 1).all()}
+                state[_kb_key(v.url)] = v
+    internal = {_kb_key(d.url) for d in db.query(DBDocument.url).filter(DBDocument.internal == 1).all()}
     docs = [v for u, v in state.items()
             if not v.removed and u not in internal and (v.slug or "") not in SKIP_SLUGS]
-    return docs, exact
+    return docs, exact, last_change
 
 
 @app.get("/admin/kb-snapshot")
@@ -660,10 +677,10 @@ def kb_snapshot(at: str, with_text: int = 1):
     t = _parse_at(at)
     db = SessionLocal()
     try:
-        docs, exact = _kb_state(db, t)
+        docs, exact, last_change = _kb_state(db, t)
         if not docs:
             return {"version": None, "exact": False, "documents": []}
-        vmax = max(v.valid_from for v in docs)
+        vmax = last_change if exact else max(v.valid_from for v in docs)
         version = "kb@" + vmax.strftime("%Y-%m-%dT%H:%M")
         if not exact:
             version += "~" + t.strftime("%Y-%m-%d")
@@ -698,13 +715,13 @@ def kb_versions_backfill(payload: KBVersionsUpload):
         cur = {}
         for v in (db.query(DBDocumentVersion).filter(DBDocumentVersion.valid_from <= t)
                     .order_by(DBDocumentVersion.valid_from, DBDocumentVersion.id).all()):
-            cur[v.url] = v
+            cur[_kb_key(v.url)] = v
         added = same = removed = 0
         seen = set()
         for r in records:
-            seen.add(r["url"])
+            seen.add(_kb_key(r["url"]))
             h = _hash(r.get("markdown", ""))
-            v = cur.get(r["url"])
+            v = cur.get(_kb_key(r["url"]))
             if v is not None and not v.removed and v.content_hash == h:
                 same += 1
                 continue
@@ -731,16 +748,26 @@ def kb_versions_backfill(payload: KBVersionsUpload):
 @app.post("/admin/kb-versions/seed")
 def kb_versions_seed():
     """Один раз при включении истории: текущий текст каждой страницы становится версией
-    с valid_from = documents.updated_at. Страницы, у которых такая версия уже есть, пропускаем."""
+    с valid_from = documents.updated_at. Пропускаем страницу, только если её действующая версия
+    в истории и есть этот текст."""
     db = SessionLocal()
     try:
-        have = {(u, h) for u, h in db.query(DBDocumentVersion.url, DBDocumentVersion.content_hash).all()}
+        latest = {}
+        for v in (db.query(DBDocumentVersion)
+                    .order_by(DBDocumentVersion.valid_from, DBDocumentVersion.id).all()):
+            latest[_kb_key(v.url)] = v
         added = 0
         for d in db.query(DBDocument).filter(DBDocument.removed_at.is_(None)).all():
-            if (d.url, d.content_hash) in have:
+            v = latest.get(_kb_key(d.url))
+            # пропускаем, только если действующая сейчас версия и есть этот текст;
+            # совпадение с давней версией (текст вернули) или снятая страница — пишем заново
+            if v is not None and not v.removed and v.content_hash == d.content_hash:
                 continue
+            vf = d.updated_at or datetime.utcnow()
+            if v is not None and vf <= v.valid_from:   # иначе более поздняя строка перекроет текущий текст
+                vf = v.valid_from + timedelta(microseconds=1)
             db.add(DBDocumentVersion(url=d.url, slug=d.slug, title=d.title, markdown=d.markdown,
-                                     content_hash=d.content_hash, valid_from=d.updated_at or datetime.utcnow(),
+                                     content_hash=d.content_hash, valid_from=vf,
                                      removed=0, source="seed"))
             added += 1
         db.commit()
